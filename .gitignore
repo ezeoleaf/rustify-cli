@@ -1,0 +1,20 @@
+# Rust
+target/
+debug
+**/*.rs.bk
+
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Config (may contain sensitive credentials)
+config.toml
+
