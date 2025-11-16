@@ -26,6 +26,8 @@ pub struct SpotifyConfig {
     pub access_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_expires_at: Option<i64>, // Unix timestamp when token expires
 
     pub device_name: String,
     pub bitrate: String, // "96", "160", "320"
@@ -53,6 +55,7 @@ impl Default for Config {
                 client_secret: None,
                 access_token: None,
                 refresh_token: None,
+                token_expires_at: None,
                 device_name: "rustify-cli".to_string(),
                 bitrate: "320".to_string(),
                 volume: 65535,
@@ -71,7 +74,6 @@ impl Default for Config {
 impl Config {
     pub fn load_or_create<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        println!("Loading config from: {:?}", path);
 
         // Create parent directory if it doesn't exist
         if let Some(parent) = path.parent() {

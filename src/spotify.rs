@@ -9,6 +9,7 @@ use librespot::playback::config::{AudioFormat, Bitrate, PlayerConfig};
 use librespot::playback::player::{Player, PlayerEvent};
 use librespot_oauth::OAuthClientBuilder;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
@@ -18,6 +19,7 @@ pub struct SpotifyClient {
     player: Arc<Player>,
     event_receiver: mpsc::UnboundedReceiver<PlayerEvent>,
     access_token: Option<String>, // Store access token for API calls
+    new_token_info: Option<(String, i64)>, // (refresh_token, expires_at) - should be saved to config
 }
 
 impl SpotifyClient {
@@ -30,15 +32,88 @@ impl SpotifyClient {
         log::debug!("Has client_id: {}", config.spotify.client_id.is_some());
         log::debug!("Has username: {}", config.spotify.username.is_some());
 
-        let (credentials, stored_token) = if let Some(access_token) = &config.spotify.access_token {
-            // Use existing access token if available
+        // Check if we need to refresh the token
+        let token_needs_refresh = if let (Some(expires_at), Some(_refresh_token)) = (
+            config.spotify.token_expires_at,
+            &config.spotify.refresh_token,
+        ) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let time_until_expiry = expires_at - now;
+            // Refresh if expired or will expire in less than 5 minutes
+            time_until_expiry < 300
+        } else {
+            false
+        };
+
+        // Try to refresh token if needed, otherwise fall through to other methods
+        let refresh_result = if token_needs_refresh
+            && config.spotify.refresh_token.is_some()
+            && config.spotify.client_id.is_some()
+        {
+            // Try to refresh the token
+            log::info!("Access token expired or expiring soon, attempting refresh...");
+            let client_id = config.spotify.client_id.as_ref().unwrap();
+            let refresh_token = config.spotify.refresh_token.as_ref().unwrap();
+            let redirect_uri = "http://localhost:8888/callback";
+            let scopes = vec![
+                "streaming",
+                "user-read-playback-state",
+                "user-modify-playback-state",
+                "user-read-email",
+                "user-library-read", // Required for saved shows/podcasts
+            ];
+
+            let oauth_client = OAuthClientBuilder::new(client_id, redirect_uri, scopes)
+                .build()
+                .context("Failed to create OAuth client for refresh")?;
+
+            match oauth_client.refresh_token(refresh_token) {
+                Ok(token_info) => {
+                    log::info!("Successfully refreshed access token");
+                    let new_token = token_info.access_token.clone();
+                    let now = std::time::Instant::now();
+                    let expires_in = if token_info.expires_at > now {
+                        token_info.expires_at.duration_since(now).as_secs() as i64
+                    } else {
+                        3600 // Default to 1 hour if already expired
+                    };
+                    let expires_at = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        + expires_in;
+
+                    Some((
+                        Credentials::with_access_token(new_token.clone()),
+                        Some(new_token),
+                        Some((token_info.refresh_token.clone(), expires_at)),
+                    ))
+                }
+                Err(e) => {
+                    log::warn!("Failed to refresh token: {:?}, will try new OAuth flow", e);
+                    None // Fall through to OAuth flow
+                }
+            }
+        } else {
+            None // No refresh needed or not possible
+        };
+
+        let (credentials, stored_token, refresh_token_value) = if let Some(result) = refresh_result
+        {
+            result
+        } else if let Some(access_token) = &config.spotify.access_token {
+            // Use existing access token if available and not expired
             log::info!("Using existing access token for authentication");
             (
                 Credentials::with_access_token(access_token.clone()),
                 Some(access_token.clone()),
+                None,
             )
         } else if let Some(client_id) = &config.spotify.client_id {
-            // Use OAuth flow to get access token
+            // Use OAuth flow to get access token (only opens browser if no valid token)
             log::info!("Initiating OAuth flow to get access token");
 
             let redirect_uri = "http://localhost:8888/callback";
@@ -46,7 +121,8 @@ impl SpotifyClient {
                 "streaming",
                 "user-read-playback-state",
                 "user-modify-playback-state",
-                "user-read-email", // Needed for Web API access
+                "user-read-email",   // Needed for Web API access
+                "user-library-read", // Required for saved shows/podcasts
             ];
 
             let oauth_client = OAuthClientBuilder::new(client_id, redirect_uri, scopes)
@@ -64,20 +140,40 @@ impl SpotifyClient {
 
             log::info!("Successfully obtained access token via OAuth");
             let token = token_info.access_token.clone();
-            (Credentials::with_access_token(token.clone()), Some(token))
+            let now = std::time::Instant::now();
+            let expires_in = if token_info.expires_at > now {
+                token_info.expires_at.duration_since(now).as_secs() as i64
+            } else {
+                3600 // Default to 1 hour if already expired
+            };
+            let expires_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + expires_in;
+
+            (
+                Credentials::with_access_token(token.clone()),
+                Some(token),
+                Some((token_info.refresh_token.clone(), expires_at)),
+            )
         } else if let (Some(username), Some(password)) =
             (&config.spotify.username, &config.spotify.password)
         {
             // Fallback to username/password (may not work anymore)
             log::warn!("Using username/password authentication (deprecated by Spotify)");
-            (Credentials::with_password(username, password), None)
+            (Credentials::with_password(username, password), None, None)
         } else {
             return Err(anyhow::anyhow!(
                 "No authentication method configured. Please provide either:\n\
-                1. OAuth credentials (client_id and client_secret) in config, or\n\
+                1. OAuth credentials (client_id) in config, or\n\
                 2. An existing access_token in config"
             ));
         };
+
+        // If we got new token info, we need to update the config
+        // We'll return this info so the caller can save it
+        let new_token_info = refresh_token_value;
 
         let session_config = SessionConfig::default();
         let session = Session::new(session_config, None);
@@ -163,7 +259,18 @@ impl SpotifyClient {
             player,
             event_receiver,
             access_token: stored_token,
+            new_token_info,
         })
+    }
+
+    /// Get new token information that should be saved to config
+    pub fn get_new_token_info(&self) -> Option<(String, i64)> {
+        self.new_token_info.clone()
+    }
+
+    /// Get the current access token
+    pub fn get_access_token(&self) -> Option<String> {
+        self.access_token.clone()
     }
 
     pub async fn play_track(&self, track_uri: &str) -> Result<()> {
@@ -216,6 +323,272 @@ impl SpotifyClient {
 
     pub fn get_event_receiver(&mut self) -> &mut mpsc::UnboundedReceiver<PlayerEvent> {
         &mut self.event_receiver
+    }
+
+    pub async fn get_user_playlists(&self) -> Result<Vec<(String, String)>> {
+        // (playlist_name, playlist_id)
+        let access_token = self.access_token.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Access token not available for API calls. Please use OAuth authentication."
+            )
+        })?;
+
+        let client = reqwest::Client::new();
+        let url = "https://api.spotify.com/v1/me/playlists?limit=50";
+
+        let response = client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", access_token))
+            .send()
+            .await
+            .context("Failed to send playlists request")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Failed to fetch playlists: {} - {}",
+                status,
+                body
+            ));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .context("Failed to parse playlists response")?;
+
+        let mut playlists = Vec::new();
+        if let Some(items) = json["items"].as_array() {
+            for item in items {
+                let name = item["name"]
+                    .as_str()
+                    .unwrap_or("Unknown Playlist")
+                    .to_string();
+                let id = item["id"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() {
+                    playlists.push((name, id));
+                }
+            }
+        }
+
+        Ok(playlists)
+    }
+
+    pub async fn get_playlist_tracks(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        // (display_name, track_uri, artist_name)
+        let access_token = self.access_token.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Access token not available for API calls. Please use OAuth authentication."
+            )
+        })?;
+
+        let client = reqwest::Client::new();
+        let url = format!(
+            "https://api.spotify.com/v1/playlists/{}/tracks?limit=100",
+            playlist_id
+        );
+
+        let response = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", access_token))
+            .send()
+            .await
+            .context("Failed to send playlist tracks request")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Failed to fetch playlist tracks: {} - {}",
+                status,
+                body
+            ));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .context("Failed to parse playlist tracks response")?;
+
+        let mut tracks = Vec::new();
+        if let Some(items) = json["items"].as_array() {
+            for item in items {
+                if let Some(track) = item["track"].as_object() {
+                    if track["type"].as_str() != Some("track") {
+                        continue; // Skip non-track items (local tracks, etc.)
+                    }
+
+                    let name = track["name"]
+                        .as_str()
+                        .unwrap_or("Unknown Track")
+                        .to_string();
+
+                    let id = track["id"].as_str().unwrap_or("").to_string();
+
+                    if id.is_empty() {
+                        continue;
+                    }
+
+                    let artist_name = track["artists"]
+                        .as_array()
+                        .and_then(|artists| artists.first())
+                        .and_then(|artist| artist["name"].as_str())
+                        .unwrap_or("Unknown Artist")
+                        .to_string();
+
+                    let uri = format!("spotify:track:{}", id);
+                    let display_name = format!("{} - {}", artist_name, name);
+                    tracks.push((display_name, uri, artist_name));
+                }
+            }
+        }
+
+        Ok(tracks)
+    }
+
+    pub async fn get_saved_shows(&self) -> Result<Vec<(String, String)>> {
+        // (podcast_name, podcast_id) - Spotify API uses "shows" for podcasts
+        let access_token = self.access_token.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Access token not available for API calls. Please use OAuth authentication."
+            )
+        })?;
+
+        let client = reqwest::Client::new();
+        let url = "https://api.spotify.com/v1/me/shows?limit=50";
+
+        let response = client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", access_token))
+            .send()
+            .await
+            .context("Failed to send saved shows request")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Failed to fetch saved shows: {} - {}",
+                status,
+                body
+            ));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .context("Failed to parse saved shows response")?;
+
+        let mut shows = Vec::new();
+        if let Some(items) = json["items"].as_array() {
+            for item in items {
+                if let Some(show) = item["show"].as_object() {
+                    let name = show["name"].as_str().unwrap_or("Unknown Show").to_string();
+                    let id = show["id"].as_str().unwrap_or("").to_string();
+                    if !id.is_empty() {
+                        shows.push((name, id));
+                    }
+                }
+            }
+        }
+
+        Ok(shows)
+    }
+
+    pub async fn get_show_episodes(&self, show_id: &str) -> Result<Vec<(String, String, String)>> {
+        // (display_name, episode_uri, show_name)
+        let access_token = self.access_token.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Access token not available for API calls. Please use OAuth authentication."
+            )
+        })?;
+
+        let client = reqwest::Client::new();
+        let url = format!(
+            "https://api.spotify.com/v1/shows/{}/episodes?limit=50&market=US",
+            show_id
+        );
+
+        let response = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", access_token))
+            .send()
+            .await
+            .context("Failed to send show episodes request")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Failed to fetch show episodes: {} - {}",
+                status,
+                body
+            ));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .context("Failed to parse show episodes response")?;
+
+        let mut episodes = Vec::new();
+        if let Some(items) = json["items"].as_array() {
+            for item in items {
+                let name = item["name"]
+                    .as_str()
+                    .unwrap_or("Unknown Episode")
+                    .to_string();
+
+                let id = item["id"].as_str().unwrap_or("").to_string();
+
+                if id.is_empty() {
+                    continue;
+                }
+
+                let show_name = item["show"]
+                    .as_object()
+                    .and_then(|show| show["name"].as_str())
+                    .unwrap_or("Unknown Show")
+                    .to_string();
+
+                let uri = format!("spotify:episode:{}", id);
+                let display_name = format!("{} - {}", show_name, name);
+                episodes.push((display_name, uri, show_name));
+            }
+        }
+
+        Ok(episodes)
+    }
+
+    pub async fn play_episode(&self, episode_uri: &str) -> Result<()> {
+        // Parse Spotify URI (e.g., spotify:episode:4iV5W9uYEdYUVa79Axb7Rh)
+        let spotify_id = if episode_uri.starts_with("spotify:") {
+            let parts: Vec<&str> = episode_uri.split(':').collect();
+            if parts.len() >= 3 {
+                let id_str = parts[2];
+                SpotifyId::from_base62(id_str)
+                    .or_else(|_| SpotifyId::from_base16(id_str))
+                    .context("Failed to parse Spotify ID from URI")?
+            } else {
+                return Err(anyhow::anyhow!(
+                    "Invalid Spotify URI format: {}",
+                    episode_uri
+                ));
+            }
+        } else {
+            SpotifyId::from_base62(episode_uri)
+                .or_else(|_| SpotifyId::from_base16(episode_uri))
+                .context("Failed to parse Spotify ID. Expected URI (spotify:episode:...) or base62/base16 ID")?
+        };
+
+        // In librespot 0.8, we need to wrap the ID in a SpotifyUri::Episode
+        let uri = SpotifyUri::Episode { id: spotify_id };
+        self.player.load(uri, true, 0);
+        Ok(())
     }
 
     pub async fn search_tracks(

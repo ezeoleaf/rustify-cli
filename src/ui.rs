@@ -32,34 +32,88 @@ pub struct App {
     selected_search_index: usize,
     search_query: String,
     is_searching: bool,
+    // Playlist support
+    playlists: Vec<(String, String)>, // (playlist_name, playlist_id)
+    selected_playlist_index: usize,
+    current_playlist_tracks: Vec<(String, String, String)>, // (display_name, track_uri, artist_name)
+    selected_track_index: usize,
+    viewing_playlist: bool,
+    current_playlist_name: Option<String>,
+    // Episode/Podcast support
+    saved_podcasts: Vec<(String, String)>, // (podcast_name, podcast_id)
+    selected_podcast_index: usize,
+    current_podcast_episodes: Vec<(String, String, String)>, // (display_name, episode_uri, podcast_name)
+    selected_episode_index: usize,
+    viewing_podcast: bool,
+    current_podcast_name: Option<String>,
+    // Navigation mode
+    view_mode: ViewMode,
+    // Settings
+    config_path: std::path::PathBuf,
+    settings_client_id: String,
+    settings_redirect_uri: String,
+    settings_field_selected: usize, // 0: client_id, 1: redirect_uri, 2: save
+    is_editing_settings: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Search,
+    Playlists,
+    Podcasts,
+    Settings,
 }
 
 impl App {
     pub async fn new(config: Config) -> Result<Self> {
+        let config_path = crate::get_config_path()?;
+        // Extract settings values before moving config
+        let settings_client_id = config.spotify.client_id.clone().unwrap_or_default();
+
         // Initialize Spotify client if credentials are available
         // Check for OAuth (client_id or access_token) or legacy username/password
         let has_credentials = config.spotify.client_id.is_some()
             || config.spotify.access_token.is_some()
             || (config.spotify.username.is_some() && config.spotify.password.is_some());
 
-        let spotify_client = if has_credentials {
+        let (spotify_client, updated_config) = if has_credentials {
             match SpotifyClient::new(&config).await {
                 Ok(client) => {
                     log::info!("Spotify client initialized successfully");
-                    Some(client)
+
+                    // Save new token info if we got it
+                    let mut config_to_save = config.clone();
+                    if let Some((refresh_token, expires_at)) = client.get_new_token_info() {
+                        config_to_save.spotify.refresh_token = Some(refresh_token);
+                        config_to_save.spotify.token_expires_at = Some(expires_at);
+                        // Get access token from client's get_access_token method if available
+                        if let Some(token) = client.get_access_token() {
+                            config_to_save.spotify.access_token = Some(token);
+                        }
+
+                        // Save to config file
+                        let config_path = crate::get_config_path()?;
+                        if let Err(e) = config_to_save.save(&config_path) {
+                            log::warn!("Failed to save updated token to config: {}", e);
+                        } else {
+                            log::info!("Saved updated token to config file");
+                        }
+                    }
+
+                    (Some(client), config_to_save)
                 }
                 Err(e) => {
                     log::warn!("Failed to initialize Spotify client: {}", e);
-                    None
+                    (None, config)
                 }
             }
         } else {
             log::warn!("No Spotify credentials configured. Add client_id, access_token, or username/password to config.");
-            None
+            (None, config)
         };
 
         Ok(Self {
-            config,
+            config: updated_config,
             spotify_client,
             should_quit: false,
             current_track: None,
@@ -72,6 +126,24 @@ impl App {
             is_searching: false,
             position_ms: 0,
             duration_ms: 0,
+            playlists: vec![],
+            selected_playlist_index: 0,
+            current_playlist_tracks: vec![],
+            selected_track_index: 0,
+            viewing_playlist: false,
+            current_playlist_name: None,
+            saved_podcasts: vec![],
+            selected_podcast_index: 0,
+            current_podcast_episodes: vec![],
+            selected_episode_index: 0,
+            viewing_podcast: false,
+            current_podcast_name: None,
+            view_mode: ViewMode::Search,
+            config_path,
+            settings_client_id,
+            settings_redirect_uri: "http://localhost:8888/callback".to_string(), // Default redirect URI
+            settings_field_selected: 0,
+            is_editing_settings: false,
         })
     }
 
@@ -203,33 +275,115 @@ impl App {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(chunks[1]);
 
-        // Playlist/Search results list
-        let title = if self.is_searching {
-            format!("Search: {}", self.search_query)
-        } else if !self.search_results.is_empty() {
-            format!("Search Results ({} found)", self.search_results.len())
-        } else {
-            "Search Results".to_string()
+        // Content list (Search/Playlists/Shows)
+        let (title, items, selected_index) = match self.view_mode {
+            ViewMode::Search => {
+                let title = if self.is_searching {
+                    format!("Search: {}", self.search_query)
+                } else if !self.search_results.is_empty() {
+                    format!("Search Results ({} found)", self.search_results.len())
+                } else {
+                    "Search Results".to_string()
+                };
+
+                let items: Vec<ListItem> = if self.search_results.is_empty() && !self.is_searching {
+                    vec![
+                        ListItem::new("Type '/' to search for tracks"),
+                        ListItem::new("Press 'p' for Playlists"),
+                        ListItem::new("Press 's' for Podcasts"),
+                    ]
+                } else {
+                    self.search_results
+                        .iter()
+                        .map(|(name, _, _)| ListItem::new(name.as_str()))
+                        .collect()
+                };
+                (title, items, self.selected_search_index)
+            }
+            ViewMode::Playlists => {
+                if self.viewing_playlist {
+                    let title = format!(
+                        "Playlist: {}",
+                        self.current_playlist_name.as_deref().unwrap_or("Unknown")
+                    );
+                    let items: Vec<ListItem> = if self.current_playlist_tracks.is_empty() {
+                        vec![ListItem::new("No tracks in playlist")]
+                    } else {
+                        self.current_playlist_tracks
+                            .iter()
+                            .map(|(name, _, _)| ListItem::new(name.as_str()))
+                            .collect()
+                    };
+                    (title, items, self.selected_track_index)
+                } else {
+                    let title = format!("Playlists ({} found)", self.playlists.len());
+                    let items: Vec<ListItem> = if self.playlists.is_empty() {
+                        vec![
+                            ListItem::new("Press 'p' to load playlists"),
+                            ListItem::new("Press 'b' to go back"),
+                        ]
+                    } else {
+                        self.playlists
+                            .iter()
+                            .map(|(name, _)| ListItem::new(name.as_str()))
+                            .collect()
+                    };
+                    (title, items, self.selected_playlist_index)
+                }
+            }
+            ViewMode::Podcasts => {
+                if self.viewing_podcast {
+                    let title = format!(
+                        "Podcast: {}",
+                        self.current_podcast_name.as_deref().unwrap_or("Unknown")
+                    );
+                    let items: Vec<ListItem> = if self.current_podcast_episodes.is_empty() {
+                        vec![ListItem::new("No episodes found")]
+                    } else {
+                        self.current_podcast_episodes
+                            .iter()
+                            .map(|(name, _, _)| ListItem::new(name.as_str()))
+                            .collect()
+                    };
+                    (title, items, self.selected_episode_index)
+                } else {
+                    let title = format!("Saved Podcasts ({} found)", self.saved_podcasts.len());
+                    let items: Vec<ListItem> = if self.saved_podcasts.is_empty() {
+                        vec![
+                            ListItem::new("Press 's' to load podcasts"),
+                            ListItem::new("Press 'b' to go back"),
+                        ]
+                    } else {
+                        self.saved_podcasts
+                            .iter()
+                            .map(|(name, _)| ListItem::new(name.as_str()))
+                            .collect()
+                    };
+                    (title, items, self.selected_podcast_index)
+                }
+            }
+            ViewMode::Settings => {
+                let title = "Settings".to_string();
+                let items: Vec<ListItem> = vec![
+                    ListItem::new(format!(
+                        "Client ID: {}",
+                        if self.settings_client_id.is_empty() {
+                            "<empty>"
+                        } else {
+                            "••••••••"
+                        }
+                    )),
+                    ListItem::new(format!("Redirect URI: {}", self.settings_redirect_uri)),
+                    ListItem::new("Save Settings"),
+                    ListItem::new("Cancel"),
+                ];
+                (title, items, self.settings_field_selected)
+            }
         };
 
-        let items: Vec<ListItem> = if self.search_results.is_empty() && !self.is_searching {
-            vec![
-                ListItem::new("Type '/' to search for tracks"),
-                ListItem::new("Use ↑↓ to navigate"),
-                ListItem::new("Press Enter to play"),
-            ]
-        } else {
-            self.search_results
-                .iter()
-                .map(|(name, _, _)| ListItem::new(name.as_str()))
-                .collect()
-        };
         let mut state = ratatui::widgets::ListState::default();
-        if !self.search_results.is_empty() {
-            state.select(Some(
-                self.selected_search_index
-                    .min(self.search_results.len().saturating_sub(1)),
-            ));
+        if !items.is_empty() {
+            state.select(Some(selected_index.min(items.len().saturating_sub(1))));
         }
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(title))
@@ -288,11 +442,38 @@ impl App {
         f.render_widget(info, main_chunks[1]);
 
         // Controls/Help bar
-        let help = Paragraph::new(
-            "q: Quit | /: Search | Space: Play/Pause | ↑↓: Navigate | Enter: Play | +/-: Volume | ←→: Seek | Esc: Cancel",
-        )
-        .style(Style::default().fg(Color::DarkGray))
-        .block(Block::default().borders(Borders::ALL).title("Controls"));
+        let mode_indicator = match self.view_mode {
+            ViewMode::Search => "Search",
+            ViewMode::Playlists => "Playlists",
+            ViewMode::Podcasts => "Podcasts",
+            ViewMode::Settings => "Settings",
+        };
+        let help_text = if self.view_mode == ViewMode::Settings {
+            if self.is_editing_settings {
+                format!(
+                    "Mode: {} | Editing field {} | Type to edit | Enter: Finish | Esc: Cancel",
+                    mode_indicator,
+                    match self.settings_field_selected {
+                        0 => "Client ID",
+                        1 => "Redirect URI",
+                        _ => "Unknown",
+                    }
+                )
+            } else {
+                format!(
+                    "Mode: {} | q: Quit | c: Settings | ↑↓: Navigate | Enter: Edit | b: Back",
+                    mode_indicator
+                )
+            }
+        } else {
+            format!(
+                    "Mode: {} | q: Quit | /: Search | p: Playlists | s: Podcasts | c: Settings | b: Back | Space: Play/Pause | ↑↓: Navigate | Enter: Play | +/-: Volume | ←→: Seek | Esc: Cancel",
+                    mode_indicator
+                )
+        };
+        let help = Paragraph::new(help_text)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(Block::default().borders(Borders::ALL).title("Controls"));
         f.render_widget(help, chunks[2]);
     }
 
@@ -304,6 +485,45 @@ impl App {
     }
 
     async fn handle_key(&mut self, key: KeyCode) -> Result<()> {
+        // If editing settings, handle input
+        if self.is_editing_settings {
+            match key {
+                KeyCode::Enter => {
+                    self.is_editing_settings = false;
+                }
+                KeyCode::Esc => {
+                    self.is_editing_settings = false;
+                    // Reset to original values
+                    self.settings_client_id =
+                        self.config.spotify.client_id.clone().unwrap_or_default();
+                }
+                KeyCode::Backspace => match self.settings_field_selected {
+                    0 => {
+                        self.settings_client_id.pop();
+                    }
+                    1 => {
+                        self.settings_redirect_uri.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(c) => {
+                    if !c.is_control() {
+                        match self.settings_field_selected {
+                            0 => {
+                                self.settings_client_id.push(c);
+                            }
+                            1 => {
+                                self.settings_redirect_uri.push(c);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
         // If in search mode, handle search input first
         if self.is_searching {
             match key {
@@ -363,32 +583,268 @@ impl App {
                     }
                 }
             }
-            KeyCode::Up => {
-                if !self.search_results.is_empty() && self.selected_search_index > 0 {
-                    self.selected_search_index -= 1;
+            KeyCode::Up => match self.view_mode {
+                ViewMode::Search => {
+                    if !self.search_results.is_empty() && self.selected_search_index > 0 {
+                        self.selected_search_index -= 1;
+                    }
                 }
-            }
-            KeyCode::Down => {
-                if !self.search_results.is_empty()
-                    && self.selected_search_index < self.search_results.len() - 1
-                {
-                    self.selected_search_index += 1;
+                ViewMode::Playlists => {
+                    if self.viewing_playlist {
+                        if !self.current_playlist_tracks.is_empty() && self.selected_track_index > 0
+                        {
+                            self.selected_track_index -= 1;
+                        }
+                    } else if !self.playlists.is_empty() && self.selected_playlist_index > 0 {
+                        self.selected_playlist_index -= 1;
+                    }
                 }
-            }
+                ViewMode::Podcasts => {
+                    if self.viewing_podcast {
+                        if !self.current_podcast_episodes.is_empty()
+                            && self.selected_episode_index > 0
+                        {
+                            self.selected_episode_index -= 1;
+                        }
+                    } else if !self.saved_podcasts.is_empty() && self.selected_podcast_index > 0 {
+                        self.selected_podcast_index -= 1;
+                    }
+                }
+                ViewMode::Settings => {
+                    if !self.is_editing_settings && self.settings_field_selected > 0 {
+                        self.settings_field_selected -= 1;
+                    }
+                }
+            },
+            KeyCode::Down => match self.view_mode {
+                ViewMode::Search => {
+                    if !self.search_results.is_empty()
+                        && self.selected_search_index < self.search_results.len() - 1
+                    {
+                        self.selected_search_index += 1;
+                    }
+                }
+                ViewMode::Playlists => {
+                    if self.viewing_playlist {
+                        if !self.current_playlist_tracks.is_empty()
+                            && self.selected_track_index < self.current_playlist_tracks.len() - 1
+                        {
+                            self.selected_track_index += 1;
+                        }
+                    } else if !self.playlists.is_empty()
+                        && self.selected_playlist_index < self.playlists.len() - 1
+                    {
+                        self.selected_playlist_index += 1;
+                    }
+                }
+                ViewMode::Podcasts => {
+                    if self.viewing_podcast {
+                        if !self.current_podcast_episodes.is_empty()
+                            && self.selected_episode_index < self.current_podcast_episodes.len() - 1
+                        {
+                            self.selected_episode_index += 1;
+                        }
+                    } else if !self.saved_podcasts.is_empty()
+                        && self.selected_podcast_index < self.saved_podcasts.len() - 1
+                    {
+                        self.selected_podcast_index += 1;
+                    }
+                }
+                ViewMode::Settings => {
+                    if !self.is_editing_settings && self.settings_field_selected < 3 {
+                        self.settings_field_selected += 1;
+                    }
+                }
+            },
             KeyCode::Enter => {
-                if !self.search_results.is_empty() {
-                    if let Some(ref client) = self.spotify_client {
-                        let (_, uri, _) = &self.search_results[self.selected_search_index];
-                        if let Err(e) = client.play_track(uri).await {
-                            log::error!("Failed to play track: {}", e);
+                match self.view_mode {
+                    ViewMode::Search => {
+                        if !self.search_results.is_empty() {
+                            if let Some(ref client) = self.spotify_client {
+                                let (_, uri, _) = &self.search_results[self.selected_search_index];
+                                if let Err(e) = client.play_track(uri).await {
+                                    log::error!("Failed to play track: {}", e);
+                                }
+                            }
+                        }
+                    }
+                    ViewMode::Playlists => {
+                        if self.viewing_playlist {
+                            // Play track from playlist
+                            if !self.current_playlist_tracks.is_empty() {
+                                if let Some(ref client) = self.spotify_client {
+                                    let (_, uri, _) =
+                                        &self.current_playlist_tracks[self.selected_track_index];
+                                    if let Err(e) = client.play_track(uri).await {
+                                        log::error!("Failed to play track: {}", e);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Load playlist tracks
+                            if !self.playlists.is_empty() {
+                                if let Some(ref client) = self.spotify_client {
+                                    let (name, id) = &self.playlists[self.selected_playlist_index];
+                                    match client.get_playlist_tracks(id).await {
+                                        Ok(tracks) => {
+                                            self.current_playlist_tracks = tracks;
+                                            self.current_playlist_name = Some(name.clone());
+                                            self.viewing_playlist = true;
+                                            self.selected_track_index = 0;
+                                        }
+                                        Err(e) => {
+                                            log::error!("Failed to load playlist tracks: {}", e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ViewMode::Podcasts => {
+                        if self.viewing_podcast {
+                            // Play episode
+                            if !self.current_podcast_episodes.is_empty() {
+                                if let Some(ref client) = self.spotify_client {
+                                    let (_, uri, _) =
+                                        &self.current_podcast_episodes[self.selected_episode_index];
+                                    if let Err(e) = client.play_episode(uri).await {
+                                        log::error!("Failed to play episode: {}", e);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Load podcast episodes
+                            if !self.saved_podcasts.is_empty() {
+                                if let Some(ref client) = self.spotify_client {
+                                    let (name, id) =
+                                        &self.saved_podcasts[self.selected_podcast_index];
+                                    match client.get_show_episodes(id).await {
+                                        Ok(episodes) => {
+                                            self.current_podcast_episodes = episodes;
+                                            self.current_podcast_name = Some(name.clone());
+                                            self.viewing_podcast = true;
+                                            self.selected_episode_index = 0;
+                                        }
+                                        Err(e) => {
+                                            log::error!("Failed to load podcast episodes: {}", e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ViewMode::Settings => {
+                        if self.is_editing_settings {
+                            // Finish editing
+                            self.is_editing_settings = false;
+                        } else {
+                            match self.settings_field_selected {
+                                0..=1 => {
+                                    // Start editing the selected field
+                                    self.is_editing_settings = true;
+                                }
+                                2 => {
+                                    // Save settings
+                                    self.config.spotify.client_id =
+                                        if self.settings_client_id.is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.settings_client_id.clone())
+                                        };
+
+                                    // Save to config file
+                                    if let Err(e) = self.config.save(&self.config_path) {
+                                        log::error!("Failed to save config: {}", e);
+                                    } else {
+                                        log::info!("Settings saved successfully");
+                                        // Go back to search view
+                                        self.view_mode = ViewMode::Search;
+                                    }
+                                }
+                                3 => {
+                                    // Cancel
+                                    self.view_mode = ViewMode::Search;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
             }
             KeyCode::Char('/') => {
-                // Start search mode
-                self.is_searching = true;
-                self.search_query.clear();
+                // Start search mode (only in Search view)
+                if self.view_mode == ViewMode::Search {
+                    self.is_searching = true;
+                    self.search_query.clear();
+                }
+            }
+            KeyCode::Char('p') => {
+                // Switch to playlists view
+                self.view_mode = ViewMode::Playlists;
+                if self.playlists.is_empty() {
+                    // Load playlists if not already loaded
+                    if let Some(ref client) = self.spotify_client {
+                        match client.get_user_playlists().await {
+                            Ok(playlists) => {
+                                self.playlists = playlists;
+                                self.selected_playlist_index = 0;
+                            }
+                            Err(e) => {
+                                log::error!("Failed to load playlists: {}", e);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                // Switch to podcasts view
+                self.view_mode = ViewMode::Podcasts;
+                if self.saved_podcasts.is_empty() {
+                    // Load podcasts if not already loaded
+                    if let Some(ref client) = self.spotify_client {
+                        match client.get_saved_shows().await {
+                            Ok(shows) => {
+                                // The API returns shows (which are podcasts)
+                                self.saved_podcasts = shows;
+                                self.selected_podcast_index = 0;
+                            }
+                            Err(e) => {
+                                log::error!("Failed to load podcasts: {}", e);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('b') => {
+                // Go back from playlist/show view to list view
+                if self.view_mode == ViewMode::Playlists && self.viewing_playlist {
+                    self.viewing_playlist = false;
+                    self.current_playlist_name = None;
+                    self.current_playlist_tracks.clear();
+                    self.selected_playlist_index = 0;
+                } else if self.view_mode == ViewMode::Podcasts && self.viewing_podcast {
+                    self.viewing_podcast = false;
+                    self.current_podcast_name = None;
+                    self.current_podcast_episodes.clear();
+                    self.selected_podcast_index = 0;
+                } else if self.view_mode == ViewMode::Settings {
+                    // Go back to search view
+                    self.view_mode = ViewMode::Search;
+                } else {
+                    // Go back to search view
+                    self.view_mode = ViewMode::Search;
+                }
+            }
+            KeyCode::Char('c') => {
+                // Switch to settings view
+                if self.view_mode != ViewMode::Settings {
+                    // Initialize settings values from config
+                    self.settings_client_id =
+                        self.config.spotify.client_id.clone().unwrap_or_default();
+                    self.settings_redirect_uri = "http://localhost:8888/callback".to_string(); // Default
+                    self.settings_field_selected = 0;
+                    self.view_mode = ViewMode::Settings;
+                }
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 // Increase volume

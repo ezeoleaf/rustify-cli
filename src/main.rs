@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn get_config_path() -> Result<PathBuf> {
+pub fn get_config_path() -> Result<PathBuf> {
     // Try to get config directory from environment or use defaults
     let config_dir = if let Ok(home) = std::env::var("HOME") {
         // Unix-like systems (Linux, macOS)
