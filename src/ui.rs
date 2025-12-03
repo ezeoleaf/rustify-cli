@@ -7,13 +7,14 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph};
 use ratatui::Frame;
 use ratatui::Terminal;
 use std::io;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::spotify::SpotifyClient;
@@ -28,13 +29,20 @@ pub struct App {
     volume: u16,
     position_ms: u32,
     duration_ms: u32,
+    // For smooth position updates between player events
+    position_base_ms: u32,
+    last_position_update: Option<Instant>,
     search_results: Vec<(String, String, String)>, // (display_name, track_uri, artist_name)
     selected_search_index: usize,
+    search_offset: u32,
+    search_has_more: bool,
     search_query: String,
     is_searching: bool,
     // Playlist support
     playlists: Vec<(String, String)>, // (playlist_name, playlist_id)
     selected_playlist_index: usize,
+    playlists_offset: u32,
+    playlists_has_more: bool,
     current_playlist_tracks: Vec<(String, String, String)>, // (display_name, track_uri, artist_name)
     selected_track_index: usize,
     viewing_playlist: bool,
@@ -42,6 +50,8 @@ pub struct App {
     // Episode/Podcast support
     saved_podcasts: Vec<(String, String)>, // (podcast_name, podcast_id)
     selected_podcast_index: usize,
+    podcasts_offset: u32,
+    podcasts_has_more: bool,
     current_podcast_episodes: Vec<(String, String, String)>, // (display_name, episode_uri, podcast_name)
     selected_episode_index: usize,
     viewing_podcast: bool,
@@ -122,18 +132,26 @@ impl App {
             volume: 65535,
             search_results: vec![],
             selected_search_index: 0,
+            search_offset: 0,
+            search_has_more: false,
             search_query: String::new(),
             is_searching: false,
             position_ms: 0,
             duration_ms: 0,
+            position_base_ms: 0,
+            last_position_update: None,
             playlists: vec![],
             selected_playlist_index: 0,
+            playlists_offset: 0,
+            playlists_has_more: false,
             current_playlist_tracks: vec![],
             selected_track_index: 0,
             viewing_playlist: false,
             current_playlist_name: None,
             saved_podcasts: vec![],
             selected_podcast_index: 0,
+            podcasts_offset: 0,
+            podcasts_has_more: false,
             current_podcast_episodes: vec![],
             selected_episode_index: 0,
             viewing_podcast: false,
@@ -159,6 +177,15 @@ impl App {
         // Note: We need to access it through the client, so we'll handle it differently
 
         loop {
+            // Update playback position based on wall-clock time for smoother progress
+            if self.is_playing {
+                if let Some(start) = self.last_position_update {
+                    let elapsed = start.elapsed().as_millis() as u32;
+                    let new_pos = self.position_base_ms.saturating_add(elapsed);
+                    self.position_ms = new_pos.min(self.duration_ms);
+                }
+            }
+
             terminal.draw(|f| self.ui(f))?;
 
             // Check for player events (non-blocking)
@@ -208,6 +235,9 @@ impl App {
                 // Extract track name and artist from audio_item
                 self.current_track = Some(audio_item.name.clone());
                 self.duration_ms = audio_item.duration_ms;
+                self.position_ms = 0;
+                self.position_base_ms = 0;
+                self.last_position_update = None;
 
                 // Extract artist name from unique_fields
                 self.current_artist = match &audio_item.unique_fields {
@@ -223,24 +253,34 @@ impl App {
                 log::debug!("Track playing at {} ms", position_ms);
                 self.is_playing = true;
                 self.position_ms = position_ms;
+                self.position_base_ms = position_ms;
+                self.last_position_update = Some(Instant::now());
             }
             PlayerEvent::PositionChanged { position_ms, .. } => {
                 self.position_ms = position_ms;
+                self.position_base_ms = position_ms;
+                self.last_position_update = Some(Instant::now());
             }
             PlayerEvent::Paused { position_ms, .. } => {
                 log::debug!("Track paused at {} ms", position_ms);
                 self.is_playing = false;
                 self.position_ms = position_ms;
+                self.position_base_ms = position_ms;
+                self.last_position_update = None;
             }
             PlayerEvent::Stopped { .. } => {
                 log::debug!("Track stopped");
                 self.is_playing = false;
                 self.position_ms = 0;
+                self.position_base_ms = 0;
+                self.last_position_update = None;
             }
             PlayerEvent::EndOfTrack { .. } => {
                 log::debug!("End of track");
                 self.is_playing = false;
                 self.position_ms = 0;
+                self.position_base_ms = 0;
+                self.last_position_update = None;
             }
             PlayerEvent::VolumeChanged { volume } => {
                 self.volume = volume;
@@ -259,14 +299,36 @@ impl App {
             ])
             .split(f.size());
 
-        // Title bar
-        let title = Paragraph::new("rustify-cli - Spotify Player")
-            .style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .block(Block::default().borders(Borders::ALL));
+        // Title bar with simple tabs
+        let tabs = ["Home", "Playlists", "Podcasts", "Settings"];
+        let active = match self.view_mode {
+            ViewMode::Search => 0,
+            ViewMode::Playlists => 1,
+            ViewMode::Podcasts => 2,
+            ViewMode::Settings => 3,
+        };
+        let tab_line = Line::from(
+            tabs.iter()
+                .enumerate()
+                .map(|(i, title)| {
+                    if i == active {
+                        Span::styled(
+                            format!(" {} ", title),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Span::styled(format!(" {} ", title), Style::default().fg(Color::DarkGray))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let title = Paragraph::new(tab_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("rustify-cli - Spotify Player"),
+        );
         f.render_widget(title, chunks[0]);
 
         // Main content area
@@ -275,7 +337,7 @@ impl App {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(chunks[1]);
 
-        // Content list (Search/Playlists/Shows)
+        // Content list (Search/Playlists/Podcasts/Settings)
         let (title, items, selected_index) = match self.view_mode {
             ViewMode::Search => {
                 let title = if self.is_searching {
@@ -286,18 +348,22 @@ impl App {
                     "Search Results".to_string()
                 };
 
-                let items: Vec<ListItem> = if self.search_results.is_empty() && !self.is_searching {
-                    vec![
-                        ListItem::new("Type '/' to search for tracks"),
-                        ListItem::new("Press 'p' for Playlists"),
-                        ListItem::new("Press 's' for Podcasts"),
-                    ]
-                } else {
-                    self.search_results
-                        .iter()
-                        .map(|(name, _, _)| ListItem::new(name.as_str()))
-                        .collect()
-                };
+                let mut items: Vec<ListItem> =
+                    if self.search_results.is_empty() && !self.is_searching {
+                        vec![
+                            ListItem::new("Type '/' to search for tracks"),
+                            ListItem::new("Press 'p' for Playlists"),
+                            ListItem::new("Press 's' for Podcasts"),
+                        ]
+                    } else {
+                        self.search_results
+                            .iter()
+                            .map(|(name, _, _)| ListItem::new(name.as_str()))
+                            .collect()
+                    };
+                if self.search_has_more && !self.search_results.is_empty() {
+                    items.push(ListItem::new("... More"));
+                }
                 (title, items, self.selected_search_index)
             }
             ViewMode::Playlists => {
@@ -317,7 +383,7 @@ impl App {
                     (title, items, self.selected_track_index)
                 } else {
                     let title = format!("Playlists ({} found)", self.playlists.len());
-                    let items: Vec<ListItem> = if self.playlists.is_empty() {
+                    let mut items: Vec<ListItem> = if self.playlists.is_empty() {
                         vec![
                             ListItem::new("Press 'p' to load playlists"),
                             ListItem::new("Press 'b' to go back"),
@@ -328,6 +394,9 @@ impl App {
                             .map(|(name, _)| ListItem::new(name.as_str()))
                             .collect()
                     };
+                    if self.playlists_has_more && !self.playlists.is_empty() {
+                        items.push(ListItem::new("... More"));
+                    }
                     (title, items, self.selected_playlist_index)
                 }
             }
@@ -348,7 +417,7 @@ impl App {
                     (title, items, self.selected_episode_index)
                 } else {
                     let title = format!("Saved Podcasts ({} found)", self.saved_podcasts.len());
-                    let items: Vec<ListItem> = if self.saved_podcasts.is_empty() {
+                    let mut items: Vec<ListItem> = if self.saved_podcasts.is_empty() {
                         vec![
                             ListItem::new("Press 's' to load podcasts"),
                             ListItem::new("Press 'b' to go back"),
@@ -359,6 +428,9 @@ impl App {
                             .map(|(name, _)| ListItem::new(name.as_str()))
                             .collect()
                     };
+                    if self.podcasts_has_more && !self.saved_podcasts.is_empty() {
+                        items.push(ListItem::new("... More"));
+                    }
                     (title, items, self.selected_podcast_index)
                 }
             }
@@ -435,6 +507,28 @@ impl App {
                 )
             } else {
                 String::new()
+            }),
+            // Simple wave visualization based on playback position
+            Line::from({
+                // Pseudo-random oscilloscope-style bar that "wiggles" while playing.
+                // We don't have access to real audio samples, so we derive a pattern
+                // from the current playback position for visual movement.
+                let bars = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+                let mut s = String::from("Scope: ");
+                if self.is_playing && self.duration_ms > 0 {
+                    let base = self.position_ms / 150; // change speed by tweaking divisor
+                    for i in 0..24 {
+                        let x = base.wrapping_add(i as u32);
+                        // Simple integer hash to get a repeatable but "random-looking" level
+                        let h = x ^ (x << 5) ^ (x >> 3);
+                        let idx = (h as usize) % bars.len();
+                        s.push_str(bars[idx]);
+                    }
+                } else {
+                    // When paused or nothing loaded, show a flat low line
+                    s.push_str(&"▁".repeat(24));
+                }
+                s
             }),
         ];
         let info = Paragraph::new(status_text)
@@ -531,9 +625,11 @@ impl App {
                     // Perform search
                     if !self.search_query.is_empty() {
                         if let Some(ref client) = self.spotify_client {
-                            match client.search_tracks(&self.search_query, 20).await {
-                                Ok(results) => {
+                            match client.search_tracks(&self.search_query, 20, 0).await {
+                                Ok((results, has_more)) => {
                                     self.search_results = results;
+                                    self.search_offset = self.search_results.len() as u32;
+                                    self.search_has_more = has_more;
                                     self.selected_search_index = 0;
                                     self.is_searching = false;
                                 }
@@ -544,6 +640,9 @@ impl App {
                                         String::new(),
                                         String::new(),
                                     )];
+                                    self.search_has_more = false;
+                                    self.search_offset = 0;
+                                    self.selected_search_index = 0;
                                     self.is_searching = false;
                                 }
                             }
@@ -585,7 +684,14 @@ impl App {
             }
             KeyCode::Up => match self.view_mode {
                 ViewMode::Search => {
-                    if !self.search_results.is_empty() && self.selected_search_index > 0 {
+                    let max_index = if self.search_has_more && !self.search_results.is_empty() {
+                        self.search_results.len()
+                    } else if !self.search_results.is_empty() {
+                        self.search_results.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    if max_index > 0 && self.selected_search_index > 0 {
                         self.selected_search_index -= 1;
                     }
                 }
@@ -618,9 +724,14 @@ impl App {
             },
             KeyCode::Down => match self.view_mode {
                 ViewMode::Search => {
-                    if !self.search_results.is_empty()
-                        && self.selected_search_index < self.search_results.len() - 1
-                    {
+                    let max_index = if self.search_has_more && !self.search_results.is_empty() {
+                        self.search_results.len() // includes "... More"
+                    } else if !self.search_results.is_empty() {
+                        self.search_results.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    if self.selected_search_index < max_index {
                         self.selected_search_index += 1;
                     }
                 }
@@ -631,10 +742,15 @@ impl App {
                         {
                             self.selected_track_index += 1;
                         }
-                    } else if !self.playlists.is_empty()
-                        && self.selected_playlist_index < self.playlists.len() - 1
-                    {
-                        self.selected_playlist_index += 1;
+                    } else if !self.playlists.is_empty() {
+                        let max_index = if self.playlists_has_more {
+                            self.playlists.len() // includes \"... More\"
+                        } else {
+                            self.playlists.len().saturating_sub(1)
+                        };
+                        if self.selected_playlist_index < max_index {
+                            self.selected_playlist_index += 1;
+                        }
                     }
                 }
                 ViewMode::Podcasts => {
@@ -644,10 +760,15 @@ impl App {
                         {
                             self.selected_episode_index += 1;
                         }
-                    } else if !self.saved_podcasts.is_empty()
-                        && self.selected_podcast_index < self.saved_podcasts.len() - 1
-                    {
-                        self.selected_podcast_index += 1;
+                    } else if !self.saved_podcasts.is_empty() {
+                        let max_index = if self.podcasts_has_more {
+                            self.saved_podcasts.len() // includes \"... More\"
+                        } else {
+                            self.saved_podcasts.len().saturating_sub(1)
+                        };
+                        if self.selected_podcast_index < max_index {
+                            self.selected_podcast_index += 1;
+                        }
                     }
                 }
                 ViewMode::Settings => {
@@ -660,7 +781,27 @@ impl App {
                 match self.view_mode {
                     ViewMode::Search => {
                         if !self.search_results.is_empty() {
-                            if let Some(ref client) = self.spotify_client {
+                            // If last item is "... More", load next page
+                            let is_more = self.search_has_more
+                                && self.selected_search_index == self.search_results.len();
+                            if is_more {
+                                if let Some(ref client) = self.spotify_client {
+                                    match client
+                                        .search_tracks(&self.search_query, 20, self.search_offset)
+                                        .await
+                                    {
+                                        Ok((more_results, has_more)) => {
+                                            self.search_results.extend(more_results);
+                                            self.search_offset = self.search_results.len() as u32;
+                                            self.search_has_more = has_more;
+                                        }
+                                        Err(e) => {
+                                            log::error!("Search pagination failed: {}", e);
+                                            self.search_has_more = false;
+                                        }
+                                    }
+                                }
+                            } else if let Some(ref client) = self.spotify_client {
                                 let (_, uri, _) = &self.search_results[self.selected_search_index];
                                 if let Err(e) = client.play_track(uri).await {
                                     log::error!("Failed to play track: {}", e);
@@ -681,9 +822,27 @@ impl App {
                                 }
                             }
                         } else {
-                            // Load playlist tracks
+                            // Load playlist tracks or more playlists
                             if !self.playlists.is_empty() {
-                                if let Some(ref client) = self.spotify_client {
+                                let is_more = self.playlists_has_more
+                                    && self.selected_playlist_index == self.playlists.len();
+                                if is_more {
+                                    // Load more playlists
+                                    if let Some(ref client) = self.spotify_client {
+                                        match client.get_user_playlists(self.playlists_offset).await
+                                        {
+                                            Ok((more, has_more)) => {
+                                                self.playlists.extend(more);
+                                                self.playlists_offset = self.playlists.len() as u32;
+                                                self.playlists_has_more = has_more;
+                                            }
+                                            Err(e) => {
+                                                log::error!("Failed to load more playlists: {}", e);
+                                                self.playlists_has_more = false;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(ref client) = self.spotify_client {
                                     let (name, id) = &self.playlists[self.selected_playlist_index];
                                     match client.get_playlist_tracks(id).await {
                                         Ok(tracks) => {
@@ -713,9 +872,26 @@ impl App {
                                 }
                             }
                         } else {
-                            // Load podcast episodes
+                            // Load podcast episodes or more podcasts
                             if !self.saved_podcasts.is_empty() {
-                                if let Some(ref client) = self.spotify_client {
+                                let is_more = self.podcasts_has_more
+                                    && self.selected_podcast_index == self.saved_podcasts.len();
+                                if is_more {
+                                    if let Some(ref client) = self.spotify_client {
+                                        match client.get_saved_shows(self.podcasts_offset).await {
+                                            Ok((more, has_more)) => {
+                                                self.saved_podcasts.extend(more);
+                                                self.podcasts_offset =
+                                                    self.saved_podcasts.len() as u32;
+                                                self.podcasts_has_more = has_more;
+                                            }
+                                            Err(e) => {
+                                                log::error!("Failed to load more podcasts: {}", e);
+                                                self.podcasts_has_more = false;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(ref client) = self.spotify_client {
                                     let (name, id) =
                                         &self.saved_podcasts[self.selected_podcast_index];
                                     match client.get_show_episodes(id).await {
@@ -772,11 +948,13 @@ impl App {
                 }
             }
             KeyCode::Char('/') => {
-                // Start search mode (only in Search view)
-                if self.view_mode == ViewMode::Search {
-                    self.is_searching = true;
-                    self.search_query.clear();
-                }
+                // Go to Home/Search tab and start search mode from any view
+                self.view_mode = ViewMode::Search;
+                self.is_searching = true;
+                self.search_query.clear();
+                self.search_results.clear();
+                self.search_offset = 0;
+                self.search_has_more = false;
             }
             KeyCode::Char('p') => {
                 // Switch to playlists view
@@ -784,9 +962,11 @@ impl App {
                 if self.playlists.is_empty() {
                     // Load playlists if not already loaded
                     if let Some(ref client) = self.spotify_client {
-                        match client.get_user_playlists().await {
-                            Ok(playlists) => {
+                        match client.get_user_playlists(0).await {
+                            Ok((playlists, has_more)) => {
                                 self.playlists = playlists;
+                                self.playlists_offset = self.playlists.len() as u32;
+                                self.playlists_has_more = has_more;
                                 self.selected_playlist_index = 0;
                             }
                             Err(e) => {
@@ -802,10 +982,12 @@ impl App {
                 if self.saved_podcasts.is_empty() {
                     // Load podcasts if not already loaded
                     if let Some(ref client) = self.spotify_client {
-                        match client.get_saved_shows().await {
-                            Ok(shows) => {
+                        match client.get_saved_shows(0).await {
+                            Ok((shows, has_more)) => {
                                 // The API returns shows (which are podcasts)
                                 self.saved_podcasts = shows;
+                                self.podcasts_offset = self.saved_podcasts.len() as u32;
+                                self.podcasts_has_more = has_more;
                                 self.selected_podcast_index = 0;
                             }
                             Err(e) => {
@@ -867,17 +1049,21 @@ impl App {
                 }
             }
             KeyCode::Left => {
-                // Seek backward 10 seconds
-                if let Some(ref client) = self.spotify_client {
-                    let new_position = self.position_ms.saturating_sub(10000);
-                    client.seek(new_position);
+                // Seek backward 10 seconds (only if a track is loaded)
+                if self.current_track.is_some() && self.duration_ms > 0 {
+                    if let Some(ref client) = self.spotify_client {
+                        let new_position = self.position_ms.saturating_sub(10000);
+                        client.seek(new_position);
+                    }
                 }
             }
             KeyCode::Right => {
-                // Seek forward 10 seconds
-                if let Some(ref client) = self.spotify_client {
-                    let new_position = (self.position_ms as u32 + 10000).min(self.duration_ms);
-                    client.seek(new_position);
+                // Seek forward 10 seconds (only if a track is loaded)
+                if self.current_track.is_some() && self.duration_ms > 0 {
+                    if let Some(ref client) = self.spotify_client {
+                        let new_position = (self.position_ms as u32 + 10000).min(self.duration_ms);
+                        client.seek(new_position);
+                    }
                 }
             }
             _ => {}

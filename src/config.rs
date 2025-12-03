@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use log::info;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -74,7 +75,7 @@ impl Default for Config {
 impl Config {
     pub fn load_or_create<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-
+        info!("Loading config from: {:?}", path);
         // Create parent directory if it doesn't exist
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)

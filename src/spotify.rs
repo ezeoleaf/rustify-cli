@@ -8,6 +8,7 @@ use librespot::playback::audio_backend::Sink;
 use librespot::playback::config::{AudioFormat, Bitrate, PlayerConfig};
 use librespot::playback::player::{Player, PlayerEvent};
 use librespot_oauth::OAuthClientBuilder;
+use log::info;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -47,13 +48,13 @@ impl SpotifyClient {
         } else {
             false
         };
-
-        // Try to refresh token if needed, otherwise fall through to other methods
+        log::info!("Token needs refresh: {}", token_needs_refresh);
+        // Try to refresh token if needed, otherwise fall through to other methods.
+        // IMPORTANT: use the async refresh API to avoid blocking the Tokio runtime.
         let refresh_result = if token_needs_refresh
             && config.spotify.refresh_token.is_some()
             && config.spotify.client_id.is_some()
         {
-            // Try to refresh the token
             log::info!("Access token expired or expiring soon, attempting refresh...");
             let client_id = config.spotify.client_id.as_ref().unwrap();
             let refresh_token = config.spotify.refresh_token.as_ref().unwrap();
@@ -70,7 +71,8 @@ impl SpotifyClient {
                 .build()
                 .context("Failed to create OAuth client for refresh")?;
 
-            match oauth_client.refresh_token(refresh_token) {
+            info!("Refreshing token (async): {}", refresh_token);
+            match oauth_client.refresh_token_async(refresh_token).await {
                 Ok(token_info) => {
                     log::info!("Successfully refreshed access token");
                     let new_token = token_info.access_token.clone();
@@ -93,7 +95,10 @@ impl SpotifyClient {
                     ))
                 }
                 Err(e) => {
-                    log::warn!("Failed to refresh token: {:?}, will try new OAuth flow", e);
+                    log::warn!(
+                        "Failed to refresh token asynchronously: {:?}, will try new OAuth flow",
+                        e
+                    );
                     None // Fall through to OAuth flow
                 }
             }
@@ -113,8 +118,9 @@ impl SpotifyClient {
                 None,
             )
         } else if let Some(client_id) = &config.spotify.client_id {
-            // Use OAuth flow to get access token (only opens browser if no valid token)
-            log::info!("Initiating OAuth flow to get access token");
+            // Use OAuth flow to get access token (only opens browser if no valid token).
+            // IMPORTANT: use the async OAuth API to avoid blocking the Tokio runtime.
+            log::info!("Initiating OAuth flow (async) to get access token");
 
             let redirect_uri = "http://localhost:8888/callback";
             let scopes = vec![
@@ -127,15 +133,18 @@ impl SpotifyClient {
 
             let oauth_client = OAuthClientBuilder::new(client_id, redirect_uri, scopes)
                 .open_in_browser()
-                .with_custom_message("Authentication successful! You can close this page and return to the terminal.")
+                .with_custom_message(
+                    "Authentication successful! You can close this page and return to the terminal.",
+                )
                 .build()
                 .context("Failed to create OAuth client. Make sure your client_id is valid.")?;
 
-            // Note: get_access_token() is synchronous and will:
-            // 1. Generate auth URL and print it (or open browser if open_in_browser() was called)
-            // 2. Wait for callback on localhost:8888
+            // Use async OAuth flow to avoid blocking the runtime.
+            // 1. Generate auth URL and open browser (if configured)
+            // 2. Wait for callback on localhost:8888 asynchronously
             let token_info = oauth_client
-                .get_access_token()
+                .get_access_token_async()
+                .await
                 .context("Failed to get access token via OAuth. Make sure you authorized the app and the redirect URI matches your Spotify app settings.")?;
 
             log::info!("Successfully obtained access token via OAuth");
@@ -325,7 +334,9 @@ impl SpotifyClient {
         &mut self.event_receiver
     }
 
-    pub async fn get_user_playlists(&self) -> Result<Vec<(String, String)>> {
+    /// Get user's playlists with pagination support.
+    /// Returns (playlists, has_more).
+    pub async fn get_user_playlists(&self, offset: u32) -> Result<(Vec<(String, String)>, bool)> {
         // (playlist_name, playlist_id)
         let access_token = self.access_token.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -334,7 +345,10 @@ impl SpotifyClient {
         })?;
 
         let client = reqwest::Client::new();
-        let url = "https://api.spotify.com/v1/me/playlists?limit=50";
+        let url = format!(
+            "https://api.spotify.com/v1/me/playlists?limit=50&offset={}",
+            offset
+        );
 
         let response = client
             .get(url)
@@ -372,7 +386,9 @@ impl SpotifyClient {
             }
         }
 
-        Ok(playlists)
+        let has_more = json.get("next").and_then(|n| n.as_str()).is_some();
+
+        Ok((playlists, has_more))
     }
 
     pub async fn get_playlist_tracks(
@@ -450,7 +466,9 @@ impl SpotifyClient {
         Ok(tracks)
     }
 
-    pub async fn get_saved_shows(&self) -> Result<Vec<(String, String)>> {
+    /// Get user's saved podcasts (shows) with pagination support.
+    /// Returns (podcasts, has_more).
+    pub async fn get_saved_shows(&self, offset: u32) -> Result<(Vec<(String, String)>, bool)> {
         // (podcast_name, podcast_id) - Spotify API uses "shows" for podcasts
         let access_token = self.access_token.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -459,7 +477,10 @@ impl SpotifyClient {
         })?;
 
         let client = reqwest::Client::new();
-        let url = "https://api.spotify.com/v1/me/shows?limit=50";
+        let url = format!(
+            "https://api.spotify.com/v1/me/shows?limit=50&offset={}",
+            offset
+        );
 
         let response = client
             .get(url)
@@ -496,7 +517,9 @@ impl SpotifyClient {
             }
         }
 
-        Ok(shows)
+        let has_more = json.get("next").and_then(|n| n.as_str()).is_some();
+
+        Ok((shows, has_more))
     }
 
     pub async fn get_show_episodes(&self, show_id: &str) -> Result<Vec<(String, String, String)>> {
@@ -591,11 +614,14 @@ impl SpotifyClient {
         Ok(())
     }
 
+    /// Search tracks via Spotify Web API.
+    /// Returns (results, has_more) where has_more indicates if more results are available.
     pub async fn search_tracks(
         &self,
         query: &str,
         limit: u32,
-    ) -> Result<Vec<(String, String, String)>> {
+        offset: u32,
+    ) -> Result<(Vec<(String, String, String)>, bool)> {
         // Use Spotify Web API for search
         // Get access token from stored token or try to get from session
         let access_token = if let Some(token) = &self.access_token {
@@ -609,9 +635,10 @@ impl SpotifyClient {
 
         let client = reqwest::Client::new();
         let url = format!(
-            "https://api.spotify.com/v1/search?q={}&type=track&limit={}",
+            "https://api.spotify.com/v1/search?q={}&type=track&limit={}&offset={}",
             urlencoding::encode(query),
-            limit
+            limit,
+            offset
         );
 
         let response = client
@@ -649,6 +676,13 @@ impl SpotifyClient {
             }
         }
 
-        Ok(results)
+        // Determine if there are more results available
+        let has_more = json
+            .get("tracks")
+            .and_then(|t| t.get("next"))
+            .and_then(|n| n.as_str())
+            .is_some();
+
+        Ok((results, has_more))
     }
 }
